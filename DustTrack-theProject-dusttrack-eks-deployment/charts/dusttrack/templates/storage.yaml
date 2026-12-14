@@ -1,0 +1,39 @@
+# Backend data.
+# - dusttrack-db: the OLD SQLite file (the database is Amazon RDS since 2026-12-14). Kept, never
+#   deleted by Argo CD, as the source of the one-off import (database.migrateFromSqlite) and a backup.
+# - dusttrack-uploads: inspection photos. Written by the backend, READ by the AI
+#   pods (images are passed by reference), so it must be ReadWriteMany: Amazon EFS
+#   (EFS CSI driver, "efs-sc" StorageClass; created by Terraform: infra/eks/modules/platform).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dusttrack-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: backend
+    {{- include "dusttrack.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep                              # data survives "helm uninstall"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false  # and Argo CD never deletes it
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: gp3
+  resources:
+    requests: { storage: 5Gi }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dusttrack-uploads
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: backend
+    {{- include "dusttrack.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep                              # data survives "helm uninstall"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false  # and Argo CD never deletes it
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: efs-sc
+  resources:
+    requests: { storage: 20Gi }   # EFS is elastic; the value is required but not enforced

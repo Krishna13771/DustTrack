@@ -1,0 +1,272 @@
+# DustTrack CI/CD (GitOps):
+#   validate -> Terraform checks -> security scans -> build, scan, SBOM, push to ECR (immutable sha-<commit> tag)
+#   -> release: commit the new tag to charts/dusttrack/values-dev.yaml
+#   -> Argo CD (inside the cluster) sees the commit and performs the rolling update
+#   -> verify: wait for the new image, rollout status, smoke test through the ALB;
+#      on failure the release commit is reverted and Argo CD rolls the app back.
+#
+# CI never applies application manifests to the cluster: Argo CD pulls them from Git. CI only
+# reads the cluster (Kubernetes "view" in the app namespace) to verify the rollout.
+#
+# Pull requests only run the validate, Terraform and security stages. Pushes to the deployment branches
+# also build, push and - when the repository variable EKS_DEPLOY_ENABLED is "true" - release.
+#
+# AWS access: GitHub OIDC -> IAM role (vars.AWS_DEPLOY_ROLE_ARN, created by
+# infra/eks/modules/cicd). No AWS keys are stored in GitHub.
+#
+# Repository variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   AWS_DEPLOY_ROLE_ARN   terraform output github_actions_role_arn
+#   EKS_CLUSTER_NAME      terraform output cluster_name      (e.g. dusttrack-dev)
+#   EKS_DEPLOY_ENABLED    "true" while the cluster exists
+# (ACM_CERTIFICATE_ARN and WAF_ACL_ARN are no longer used: Terraform passes them to Argo CD.)
+name: CI/CD
+
+on:
+  push:
+    branches: [dusttrack-eks-deployment, main]
+    paths-ignore: ["docs/**", "**/*.md", "infra/**", ".github/workflows/infra.yml"]
+  pull_request:
+    branches: [dusttrack-eks-deployment, main]
+    paths-ignore: ["docs/**", "**/*.md", "infra/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cicd-${{ github.ref }}
+  cancel-in-progress: false # never interrupt a deployment half-way
+
+env:
+  AWS_REGION: ap-south-1
+  NAMESPACE: dusttrack
+
+jobs:
+  validate:
+    name: Validate (frontend build, Helm chart)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Frontend production build, Helm lint + render + kubeconform.
+      - name: Validate
+        run: sh scripts/validate.sh
+
+  terraform:
+    name: Terraform (fmt, validate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.14.7
+      - name: Format check (all stacks)
+        run: terraform fmt -check -recursive infra
+      # No AWS access needed: providers and modules are validated without a backend.
+      - name: Validate platform stack (infra/eks)
+        run: terraform -chdir=infra/eks init -backend=false -input=false && terraform -chdir=infra/eks validate
+      - name: Validate bootstrap stack (infra/bootstrap)
+        run: terraform -chdir=infra/bootstrap init -backend=false -input=false && terraform -chdir=infra/bootstrap validate
+
+  security:
+    name: Security scans
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # full history for the git secret scan
+      - name: Secret scan of the whole git history (gitleaks; fails on any finding)
+        # Reviewed false positives are listed in .gitleaksignore. Image pinned by digest.
+        run: >-
+          docker run --rm -v "$PWD:/repo" -w /repo
+          zricethezav/gitleaks:v8.24.3@sha256:e1b35e12a8c6fa8901f060459cfb6b2fc4c484d3afbe3b029733a3bbfab07055
+          git /repo --redact --no-banner --exit-code 1
+      - name: Secret scan of the working tree (Trivy; fails on any finding)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: "1"
+      - name: Dependency and Dockerfile scan (HIGH/CRITICAL, report only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: services
+          scanners: vuln,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "0"
+      - name: Render the Helm chart for scanning (as Argo CD renders it)
+        run: >-
+          helm template dusttrack charts/dusttrack --namespace dusttrack -f charts/dusttrack/values-dev.yaml
+          --set-string ingress.certificateArn=arn:aws:acm:ap-south-1:000000000000:certificate/scan
+          --set-string ingress.wafAclArn=arn:aws:wafv2:ap-south-1:000000000000:regional/webacl/scan/scan
+          > k8s-rendered.yaml
+      - name: Kubernetes manifest scan (Checkov, rendered output)
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
+        with:
+          file: k8s-rendered.yaml
+          framework: kubernetes
+          quiet: true
+          soft_fail: true # findings are reported; accepted ones are documented in docs/UC07_SUBMISSION.md
+
+  build:
+    name: Build, scan and push ${{ matrix.service.name }}
+    needs: [validate, terraform, security]
+    if: github.event_name != 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS
+    strategy:
+      fail-fast: true
+      matrix:
+        service:
+          - { name: frontend, context: services/frontend, repo: dusttrack-frontend }
+          - { name: backend, context: services/backend, repo: dusttrack-backend }
+          - { name: ai, context: services/ai-service, repo: dusttrack-ai }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+      - name: Build (version tag = git SHA)
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/${{ matrix.service.repo }}:sha-${GITHUB_SHA::7}"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker build --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE" "${{ matrix.service.context }}"
+      - name: Image scan (fail on fixable CRITICAL vulnerabilities)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: SBOM (CycloneDX) of the exact image that is pushed
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          scan-type: image
+          format: cyclonedx
+          output: sbom-${{ matrix.service.name }}.cdx.json
+      - name: Keep the SBOM with the run (90 days)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ matrix.service.name }}
+          path: sbom-${{ matrix.service.name }}.cdx.json
+          retention-days: 90
+      - name: Push to ECR (immutable tag)
+        run: |
+          docker push "$IMAGE"
+          {
+            echo "### ${{ matrix.service.name }}"
+            echo "- Image: \`$IMAGE\`"
+            echo "- Digest: \`$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")\`"
+            echo "- Trivy: no fixable CRITICAL vulnerabilities; SBOM artifact \`sbom-${{ matrix.service.name }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Release via Argo CD (GitOps)
+    needs: build
+    if: github.event_name != 'pull_request' && vars.EKS_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: eks-dev
+    # One release at a time to the shared cluster, whichever branch triggered it.
+    concurrency:
+      group: deploy-eks-dev
+      cancel-in-progress: false
+    permissions:
+      contents: write # commit the release tag to values-dev.yaml (GITHUB_TOKEN pushes never trigger workflows)
+      id-token: write # read-only cluster access to verify the rollout
+    env:
+      VALUES: charts/dusttrack/values-dev.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: true # needed to push the release commit
+      - name: Commit the new image tag (Argo CD deploys what is in Git)
+        id: release
+        run: |
+          TAG="sha-${GITHUB_SHA::7}"
+          PREVIOUS="$(sed -nE 's/^  tag: (.*)$/\1/p' "$VALUES")"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"; echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          sed -i -E "s/^  tag: .*/  tag: ${TAG}/" "$VALUES"
+          sed -i -E "s/^changeCause: .*/changeCause: \"CI ${GITHUB_EVENT_NAME} ${GITHUB_SHA::7} by ${GITHUB_ACTOR}\"/" "$VALUES"
+          # A new release replaces any per-service rollback pin (Rollback workflow).
+          sed -i -E 's/^  (frontend|backend|ai)Tag: .*/  \1Tag: ""/' "$VALUES"
+          git diff --stat
+          if git diff --quiet; then echo "Tag $TAG is already released"; echo "sha=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "release(dev): ${TAG} (from ${GITHUB_SHA::7})"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME" && break
+            [ "$i" = 5 ] && exit 1; sleep 5
+          done
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "### Released \`$TAG\` (previous \`$PREVIOUS\`) - commit \`$(git rev-parse --short HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Configure kubectl (read-only)
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER_NAME }}" --region "$AWS_REGION"
+      - name: Wait for Argo CD to roll out the new image
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: bash scripts/eks/wait-for-release.sh "$TAG" 900
+      - name: Smoke test through the load balancer
+        run: |
+          host="$(kubectl -n "$NAMESPACE" get ingress dusttrack -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+          for path in /healthz /api/health; do
+            for i in $(seq 1 12); do
+              # -k: self-signed certificate (no domain); traffic is still TLS.
+              if curl -fsSk --max-time 10 "https://$host$path" >/dev/null; then echo "OK $path"; break; fi
+              [ "$i" = 12 ] && { echo "FAILED $path"; exit 1; }
+              sleep 10
+            done
+          done
+      - name: Automatic rollback on failure (git revert -> Argo CD redeploys the previous tag)
+        if: failure() && steps.release.outputs.sha != ''
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          PREVIOUS: ${{ steps.release.outputs.previous }}
+        run: |
+          echo "::error::Release failed - reverting ${RELEASE_SHA::7}; Argo CD will redeploy ${PREVIOUS}"
+          git revert --no-edit "$RELEASE_SHA"
+          for _ in 1 2 3 4 5; do
+            git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME" && break
+            sleep 5
+          done
+          bash scripts/eks/wait-for-release.sh "$PREVIOUS" 900 || true
+          echo "### Release FAILED - reverted; Argo CD rolled back to \`$PREVIOUS\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Release report
+        if: always()
+        run: |
+          {
+            echo "## Release report (${{ job.status }})"
+            echo "Commit \`${GITHUB_SHA::7}\`, image tag \`${{ steps.release.outputs.tag }}\`, cluster \`${{ vars.EKS_CLUSTER_NAME }}\`, deployed by Argo CD"
+            echo '```'
+            kubectl -n "$NAMESPACE" get deploy -o wide 2>&1 || true
+            kubectl -n "$NAMESPACE" get hpa 2>&1 || true
+            for d in frontend backend ai-service; do kubectl -n "$NAMESPACE" rollout history "deployment/$d" 2>&1 | tail -3; done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

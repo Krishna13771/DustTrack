@@ -1,0 +1,7 @@
+# Direct runtime dependencies. requirements.txt is the fully pinned lock.
+fastapi==0.166.0
+uvicorn[standard]==0.56.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+httpx==0.29.0
+pillow==13.0.0   # shrink photos before inference

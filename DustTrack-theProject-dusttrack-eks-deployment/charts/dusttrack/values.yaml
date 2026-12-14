@@ -1,0 +1,51 @@
+# Defaults for the DustTrack chart. Environment values: values-dev.yaml (in Git, read by Argo CD).
+# Values that change when the platform is rebuilt (certificate and WAF ARNs) are NOT stored in
+# Git: Terraform passes them to the Argo CD Application as Helm parameters (infra/eks/modules/gitops).
+
+aws:
+  accountId: ""      # required: ECR registry account
+  region: ""         # required: ECR region and Secrets Manager region
+
+clusterName: ""      # required: the ALB is named <clusterName>-alb (dashboard and clean-up find it by name)
+
+image:
+  # Registry of the three application images; default <accountId>.dkr.ecr.<region>.amazonaws.com
+  registry: ""
+  # Immutable tag of the release (sha-<commit>). Written to values-<env>.yaml by the CI/CD pipeline;
+  # a new value is what makes Argo CD start a rolling update.
+  tag: ""
+  # Optional per-service pins (set by the Rollback workflow, cleared by the next release): when set,
+  # that service runs this tag instead of image.tag.
+  frontendTag: ""
+  backendTag: ""
+  aiTag: ""
+
+# Recorded on each Deployment (kubernetes.io/change-cause) and shown by "kubectl rollout history".
+# Default: "deploy <image.tag>".
+changeCause: ""
+
+ollama:
+  image: ollama/ollama:0.40.21   # official image, not built by us
+
+ingress:
+  certificateArn: ""   # ACM certificate for HTTPS on the ALB; empty = HTTP only (Terraform always sets it on EKS)
+  wafAclArn: ""        # AWS WAF web ACL attached to the ALB; empty = no WAF (Terraform always sets it on EKS)
+
+secrets:
+  secretsManagerKey: dusttrack/dev/app   # Secrets Manager secret synced by External Secrets
+
+autoscaling:
+  targetCPUUtilization: 60
+  frontend: { minReplicas: 2, maxReplicas: 6 }
+  aiService: { minReplicas: 2, maxReplicas: 4 }
+  backend: { minReplicas: 2, maxReplicas: 4 }
+
+# Application database: Amazon RDS for PostgreSQL (infra/eks/modules/database). Host, port, user and
+# password come from the app secret (Secrets Manager). The RDS-managed master secret is read only by
+# the db-setup Job, and only to create the app role the first time.
+database:
+  masterSecretArn: ""        # set by Terraform (Argo CD Helm parameter); empty = no master secret synced
+  vpcCidr: 10.40.0.0/16      # RDS lives in the VPC's private subnets: egress on 5432 is allowed to this range only
+  # One-off import of the old SQLite database (PVC dusttrack-db) into RDS by the db-setup Job.
+  # Turn off again after the import: the Job then no longer mounts the old volume.
+  migrateFromSqlite: false

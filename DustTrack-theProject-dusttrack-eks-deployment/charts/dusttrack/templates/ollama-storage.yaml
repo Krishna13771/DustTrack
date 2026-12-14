@@ -1,0 +1,22 @@
+# Persistent model store for Ollama (~3.2 GB model + manifests; 20 GiB leaves
+# room for an updated model tag). ReadWriteOnce on EBS gp3: one Ollama pod.
+# Requires the Amazon EBS CSI driver and a "gp3" StorageClass
+# (created by Terraform: infra/eks/modules/platform).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ollama-models
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: ollama
+    app.kubernetes.io/component: inference
+    {{- include "dusttrack.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep                              # data survives "helm uninstall"
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false  # and Argo CD never deletes it
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: gp3
+  resources:
+    requests:
+      storage: 20Gi
